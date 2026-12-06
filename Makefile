@@ -18,7 +18,8 @@ APP = $(BUILD)/BTBridge.app
 
 # Rewrite this checkout's absolute path to "./" in everything the compiler records
 # (__FILE__, debug info), so no build embeds the builder's home directory.
-PREFIX_MAP = -ffile-prefix-map=$(CURDIR)/=./
+# Quoted so a workspace path containing spaces (e.g. iCloud/Google Drive) survives shell splitting.
+PREFIX_MAP = -ffile-prefix-map='$(CURDIR)/'=./
 
 ifeq ($(CONFIG),release)
 # Release: no debug info at all; -Wl,-S drops the debug map (which names the object

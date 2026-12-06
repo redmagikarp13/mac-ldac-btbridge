@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "avdtp.h"
+#include "avdtp_fixtures.h"
 
 typedef struct {
     const char *name;
@@ -18,10 +19,9 @@ static const msg kMessages[] = {
     {"GET_ALL_CAPS accept (SBC)",
      {0x12, 0x0c, 0x01, 0x00, 0x07, 0x06, 0x00, 0x00, 0x3f, 0xff, 0x02, 0x35, 0x04, 0x02, 0x02, 0x00, 0x08, 0x00},
      18},
-    {"GET_ALL_CAPS accept (LDAC)",
-     {0x32, 0x0c, 0x01, 0x00, 0x07, 0x0a, 0x00, 0xff, 0x2d, 0x01, 0x00, 0x00, 0xaa, 0x00, 0x3c, 0x07, 0x04, 0x02,
-      0x02, 0x00, 0x08, 0x00},
-     22},
+    // Bytes come from the shared fixture (tests/avdtp_fixtures.h), the same LDAC frame the
+    // golden re-pins. Only the data source moved; the split/fuzz logic below is unchanged.
+    {"GET_ALL_CAPS accept (LDAC)", {AVDTP_SINK_CAPS_LDAC_BYTES}, AVDTP_SINK_CAPS_LDAC_LEN},
     {"DISCOVER command from sink", {0x40, 0x01}, 2},
     {"SET_CONFIGURATION accept", {0x42, 0x03}, 2},
     {"DELAY_REPORT command", {0x50, 0x0d, 0x04, 0x07, 0xd0}, 5},

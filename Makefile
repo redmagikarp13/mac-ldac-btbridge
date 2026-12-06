@@ -106,16 +106,37 @@ $(BUILD)/reconnect: tools/reconnect.m | $(BUILD)
 	$(STRIP) $@
 
 # Tests.
-$(BUILD)/test_avdtp: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h | $(BUILD)
+$(BUILD)/test_avdtp: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h \
+		tests/avdtp_fixtures.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_avdtp.c src/bluetooth/avdtp.c -o $@ $(LDFLAGS)
 
-test: $(BUILD)/test_avdtp
-	./$(BUILD)/test_avdtp
+# Golden baseline of the LDAC SET_CONFIGURATION bytes (spec 002 REQ-5/REQ-7). Links
+# ldac_rtp.c to call the real ldac_rtp_config, and avdtp.c to parse the payload back.
+# No Foundation: the binary pulls in no Obj-C (verified with `nm -u`, which lists no
+# Foundation symbols), and it pins constants taken from ldacBT.h and the shared fixtures.
+$(BUILD)/test_codec_golden: tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h \
+		src/bluetooth/avdtp.c src/bluetooth/avdtp.h $(LDAC_DIR)/inc/ldacBT.h \
+		tests/avdtp_fixtures.h $(LDAC_LIB) | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_golden.c src/codec/ldac_rtp.c src/bluetooth/avdtp.c \
+		$(LDAC_LIB) -o $@ $(LDFLAGS)
 
-test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h | $(BUILD)
+test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden
+	./$(BUILD)/test_avdtp
+	./$(BUILD)/test_codec_golden
+
+# Both tests under ASan/UBSan. The golden variant matters because its localCapabilities
+# builder writes built[14] via 14 unchecked built[n++] stores (no capacity guard), and
+# ldac_rtp_create is called on paths that today return before its calloc.
+test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/avdtp_fixtures.h \
+		tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h $(LDAC_DIR)/inc/ldacBT.h \
+		$(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
 	./$(BUILD)/test_avdtp_asan
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_codec_golden.c src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) \
+		-o $(BUILD)/test_codec_golden_asan
+	./$(BUILD)/test_codec_golden_asan
 
 install:
 	$(MAKE) CONFIG=release

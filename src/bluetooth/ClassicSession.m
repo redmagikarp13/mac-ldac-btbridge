@@ -2,6 +2,7 @@
 #import "ClassicSession.h"
 #import "avdtp.h"
 
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
@@ -269,6 +270,20 @@ static xpc_object_t peerArgs(NSUUID *device) {
     xpc_object_t args = peerArgs(device);
     xpc_object_t opts = emptyDict();
     xpc_dictionary_set_int64(opts, "kCBConnectOptionConnectionOptionResetDisconnectionHistory", 1);
+    // Spec 008 T1b, measurement gate. Lucid 2.0.7's MonitorEngine puts the services key on the
+    // CONNECT (msg 45), not on the channel open (msg 29, which it also sends with an empty
+    // dict): evidence/lucid-radio-suppression-v2-monitorengine-ghidra.json, claim C1. Without
+    // it, macOS's A2DP service attaches during the connect window and then refuses our second
+    // PSM 25 channel with result 454. Env-gated so one binary can A/B the recipe:
+    // BTBRIDGE_SUPPRESS_SERVICES=1. Whether bluetoothd on macOS 26 honours 0x1000 is exactly
+    // what the measurement decides; the binary only proves Lucid sends it.
+    if (getenv("BTBRIDGE_SUPPRESS_SERVICES")) {
+        xpc_object_t services = xpc_array_create(NULL, 0);
+        xpc_array_append_value(services, xpc_int64_create(0x1000));
+        xpc_dictionary_set_value(opts, "kCBOptionServicesKey", services);
+        // No xpc_release here: this file is ARC, and ARC owns XPC objects (an explicit
+        // release is a compile error, not a style choice).
+    }
     xpc_dictionary_set_value(args, "kCBMsgArgOptions", opts);
     [self send:kMsgConnectPeer args:args];
 }

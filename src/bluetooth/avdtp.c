@@ -281,3 +281,67 @@ const char *a2dp_codec_name(const a2dp_codec_caps *c) {
         return "other";
     }
 }
+
+// The inverse of avdtp_parse_codec above. Before spec 002 T3 this assembly lived inside
+// startLDACAtRate:error: (pre-T3 A2DPLink.m:180-194), where no C test could reach it: the golden
+// that pins REQ-5's bytes was a transcription of those lines, so a swapped pair of stores here
+// would have shipped green. Moving it here makes the golden executable
+// (tests/test_codec_golden.c calls this and compares 16 bytes), which is plan 002's decision D-8.
+//
+// Field order and widths are the ones avdtp_parse_codec reads back, which the LDAC capture in
+// tests/avdtp_fixtures.h confirms against the wire: two SEID octets, the MEDIA_TRANSPORT category
+// with an empty body, then MEDIA_CODEC whose body is the media-type octet (0x00 = audio), the
+// codec type, - for a vendor codec only - the 4-byte vendor id and 2-byte vendor codec id, both
+// little-endian, and finally the codec's own information bytes.
+size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, uint8_t codec_type,
+                                     uint32_t vendor_id, uint16_t vendor_codec_id, const uint8_t *info,
+                                     size_t info_len, uint8_t *out, size_t out_cap) {
+    if (!out) return 0;
+    // info_len == 0 with a NULL info is "no information bytes", which is writable; a non-zero
+    // length with nowhere to read it from is a caller bug, and refusing beats memcpy(NULL).
+    if (info_len && !info) return 0;
+
+    const bool is_vendor = codec_type == A2DP_CODEC_VENDOR; // avdtp.h:44
+    const size_t ids = is_vendor ? 6 : 0;                   // 4 vendor_id + 2 vendor_codec_id
+    // Contract hardening, not a bug reachable from this tree. The body length is one octet on the
+    // wire, so an element longer than 0xff bytes cannot be expressed at all; the bound is put on
+    // the argument rather than left to the octet check below, because category is size_t: handed an
+    // info_len just under SIZE_MAX the sum wraps small, the octet check passes, total passes
+    // out_cap, and the memcpy near the end of this function runs past both buffers. Nothing here
+    // gets near it - the link caps info_len at codec->max_config_len and avdtp_parse_codec clamps
+    // to sizeof out->info (avdtp.c:259) - but avdtp.h states this as API for the adapters spec 002
+    // REQ-8 and spec 005 register. 0xff and not out_cap: the octet is the protocol's own limit, it
+    // holds for any buffer a caller brings, and a short out_cap is refused on its own below.
+    if (info_len > 0xff) return 0;
+    const size_t category = 2 + ids + info_len; // media type + codec type + ids + info
+    // The category length is one octet on the wire (parse_codec reads caps[i + 1], avdtp.c:245).
+    if (category > 0xff) return 0;
+    const size_t total = 2 + 2 + 2 + category; // SEIDs + transport pair + codec pair + body
+    if (total > out_cap) return 0;
+
+    size_t n = 0;
+    out[n++] = (uint8_t)(remote_seid << 2); // ACP octet: SEID in bits 7..2
+    out[n++] = (uint8_t)(local_seid << 2);  // ICI octet, same shift
+    out[n++] = AVDTP_CAT_MEDIA_TRANSPORT;    // avdtp.h:36
+    out[n++] = 0;                            // its body is empty (length 0)
+    out[n++] = AVDTP_CAT_MEDIA_CODEC;        // avdtp.h:37
+    out[n++] = (uint8_t)category;
+    out[n++] = 0x00; // media type: audio. avdtp_parse_codec reads d[1] as codec_type (avdtp.c:249-250)
+                     // and never reads this octet; nothing in 241-267 touches d[0].
+    out[n++] = codec_type;
+    if (is_vendor) {
+        // Little-endian, the order avdtp.c:254-255 parses back. For LDAC (A2DP_VENDOR_SONY =
+        // 0x0000012d, A2DP_CODEC_LDAC = 0x00aa, avdtp.h:47-48) this emits 2d 01 00 00 aa 00.
+        out[n++] = (uint8_t)vendor_id;
+        out[n++] = (uint8_t)(vendor_id >> 8);
+        out[n++] = (uint8_t)(vendor_id >> 16);
+        out[n++] = (uint8_t)(vendor_id >> 24);
+        out[n++] = (uint8_t)vendor_codec_id;
+        out[n++] = (uint8_t)(vendor_codec_id >> 8);
+    }
+    if (info_len) {
+        memcpy(out + n, info, info_len);
+        n += info_len;
+    }
+    return n;
+}

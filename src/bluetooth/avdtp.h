@@ -113,3 +113,27 @@ bool avdtp_service(avdtp_signaling *s, int timeout_ms);
 size_t avdtp_parse_discover(const uint8_t *payload, size_t len, avdtp_sep *seps, size_t max);
 bool avdtp_parse_codec(const uint8_t *caps, size_t len, a2dp_codec_caps *out);
 const char *a2dp_codec_name(const a2dp_codec_caps *c);
+
+// Inverse of avdtp_parse_codec: builds a SET_CONFIGURATION request payload (the AVDTP message
+// body, without the 2-byte signal header) for one media codec category.
+//
+// remote_seid / local_seid are endpoint ids as they appear in an AVDTP_DISCOVER /
+// avdtp_parse_discover response (avdtp.h:64-69); on the wire each is shifted left by 2 into an
+// ACP/ICI octet, exactly as A2DPLink.m did inline before spec 002 T3.
+// codec_type is an A2DP_CODEC_* value (avdtp.h:41-45). vendor_id is the 4-byte Bluetooth SIG
+// company id and vendor_codec_id the vendor's own number; both are read little-endian back by
+// avdtp_parse_codec (avdtp.c:253-255) and are only written when codec_type == A2DP_CODEC_VENDOR.
+// info / info_len are the codec's own information bytes, past the vendor header - what
+// a2dp_codec_caps describes after the ids (avdtp.h:71-79) and what an a2dp_codec_vtable's
+// select_config produces (src/codec/a2dp_codec.h).
+//
+// Writes out[0..total) and returns total, the length to hand to avdtp_request:
+//   2 SEIDs + 2 MEDIA_TRANSPORT (category + zero length) + 2 MEDIA_CODEC (category + length)
+//   + that length, which is 2 (audio octet + codec type) + 6 (vendor header, vendor codecs only)
+//   + info_len. LDAC with its 2-byte element gives 16 bytes and a category length of 10.
+// Returns 0, writing nothing, when out_cap cannot hold that, when info is NULL with a non-zero
+// info_len, or when the category length would not fit its single length octet. No caller can be
+// handed a partial payload.
+size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, uint8_t codec_type,
+                                     uint32_t vendor_id, uint16_t vendor_codec_id, const uint8_t *info,
+                                     size_t info_len, uint8_t *out, size_t out_cap);

@@ -55,13 +55,11 @@ INCLUDES = -Isrc/bluetooth -Isrc/audio -Isrc/codec -Isrc/engine -I$(LDAC_DIR)/in
 
 BLUETOOTH = src/bluetooth/ClassicSession.m src/bluetooth/A2DPLink.m src/bluetooth/avdtp.c
 AUDIO = src/audio/SystemAudioTap.m src/audio/AudioDevices.m
-# The vtable adapter (src/codec/a2dp_codec_ldac.c) and the shared matcher
-# (src/codec/a2dp_codec.c) are deliberately NOT here. Nothing in the app or the tools calls
-# them until T3 rewires the engine and the link, and spec 002 promises no observable change -
-# so the product binary must not grow inert code (plan D-9d). They build in the test targets
-# below; T3 promotes them here. `make -s CONFIG=debug` is the honest place to check it, because
-# the release link's -flto and -Wl,-dead_strip would drop the same code anyway.
-CODEC = src/codec/ldac_rtp.c
+# T3 promoted the vtable files here (plan D-9d): A2DPLink.m now negotiates through
+# a2dp_codec_ldac and a2dp_codec_match_ids, so they are production code, not inert additions.
+# Check the link with `make -s CONFIG=debug tools` and `nm` on the debug binaries - the release
+# build is stripped, so nm reports nothing there either way.
+CODEC = src/codec/ldac_rtp.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c
 ENGINE = src/engine/BridgeEngine.m
 APP_SRCS = app/main.m app/AppDelegate.m
 HEADERS = $(wildcard src/*/*.h app/*.h)
@@ -117,14 +115,18 @@ $(BUILD)/test_avdtp: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdt
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_avdtp.c src/bluetooth/avdtp.c -o $@ $(LDFLAGS)
 
 # Golden baseline of the LDAC SET_CONFIGURATION bytes (spec 002 REQ-5/REQ-7). Links
-# ldac_rtp.c to call the real ldac_rtp_config, and avdtp.c to parse the payload back.
+# ldac_rtp.c to call the real ldac_rtp_config, and avdtp.c to parse the payload back and to
+# build it the way the link now does (avdtp_build_set_configuration, plan D-8). Since T3 the
+# adapter is in the path too: check_vtable_path_matches_golden runs select_config from
+# a2dp_codec_ldac.c / a2dp_codec.c, so the golden links the same codec files the app does.
 # No Foundation: the binary pulls in no Obj-C (verified with `nm -u`, which lists no
 # Foundation symbols), and it pins constants taken from ldacBT.h and the shared fixtures.
 $(BUILD)/test_codec_golden: tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h \
+		src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
 		src/bluetooth/avdtp.c src/bluetooth/avdtp.h $(LDAC_DIR)/inc/ldacBT.h \
 		tests/avdtp_fixtures.h $(LDAC_LIB) | $(BUILD)
-	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_golden.c src/codec/ldac_rtp.c src/bluetooth/avdtp.c \
-		$(LDAC_LIB) -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_golden.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
+		src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) -o $@ $(LDFLAGS)
 
 # The vtable contract and its LDAC adapter (spec 002 REQ-1/REQ-2). Every check runs
 # production code, so this links the adapter plus what it delegates to: ldac_rtp.c for the
@@ -138,7 +140,23 @@ $(BUILD)/test_codec_vtable: tests/test_codec_vtable.c src/codec/a2dp_codec.h src
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_vtable.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
 		src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) -o $@ $(LDFLAGS)
 
-test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable
+# The string guard runs before any test binary and on purpose: a message reworded in A2DPLink.m
+# has to fail the target even when every C assertion still passes, because the golden's kErr*
+# literals are a transcription and cannot notice by themselves (REQ-7, added by T1's quality
+# review). The script's header explains the two normalizations and why it anchors on the Obj-C
+# quotes.
+#
+# Before it, the syntax-only pass (T3 review, I-4). The gate below pins text in a file no test
+# binary links - nothing in `test:` compiled A2DPLink.m at all - so the 24 message constants it pins
+# were checked as strings and never as code. This line parses that file with the flags the app builds it
+# with ($(OBJCFLAGS) is $(WARNINGS) $(OPT) $(PREFIX_MAP) -mmacosx-version-min plus -fobjc-arc, and
+# $(INCLUDES) the same search paths as the $(APP) rule) and emits nothing. T4 is the trap it closes:
+# once the engine reads the vtable's fields, `test:` would still not have compiled the layer the
+# drift gate claims to protect. Measured on this machine: 0 warnings, CONFIG=release and debug.
+test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable \
+		scripts/check-golden-strings.sh src/bluetooth/A2DPLink.m tests/test_codec_golden.c
+	$(CC) -fsyntax-only $(OBJCFLAGS) $(INCLUDES) src/bluetooth/A2DPLink.m
+	./scripts/check-golden-strings.sh
 	./$(BUILD)/test_avdtp
 	./$(BUILD)/test_codec_golden
 	./$(BUILD)/test_codec_vtable
@@ -153,8 +171,12 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
 	./$(BUILD)/test_avdtp_asan
+	# The golden's builder checks write into out[32] and exact[16] at the exact capacity, and
+	# the refusal pins are sentinels past the end of info[] - this variant is what proves the
+	# builder never stores one byte past out_cap.
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
-		tests/test_codec_golden.c src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) \
+		tests/test_codec_golden.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
+		src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) \
 		-o $(BUILD)/test_codec_golden_asan
 	./$(BUILD)/test_codec_golden_asan
 	# Runs the adapter's delegation too. Note this does NOT catch an unpaired create/destroy:

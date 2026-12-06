@@ -4,8 +4,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+#include "a2dp_codec.h"
 #include "avdtp.h"
-#include "ldac_rtp.h"
 
 static const uint8_t kLocalSEID = 1;
 
@@ -17,7 +17,46 @@ static NSError *linkError(NSString *msg) {
     return [NSError errorWithDomain:@"A2DPLink" code:1 userInfo:@{NSLocalizedDescriptionKey : msg}];
 }
 
+// The vtable's display name as an NSString: the one place codec->name is boxed. Measured on this
+// machine with a throwaway program, @(NULL) is [NSString stringWithUTF8String:NULL] and that does
+// not return nil - it raises NSInvalidArgumentException ("*** +[NSString stringWithUTF8String:]:
+// NULL cString"), which uncaught aborts the process. So an adapter registered from outside this
+// tree (spec 002 REQ-8, spec 005) that leaves name unset would take the app down on the way to its
+// first refusal message, and a2dp_codec.h requires no name: it documents name as a display name
+// only ("Display name (LDAC). Diagnostic use only"). The placeholder is a name and not a message,
+// so it appears in no pin of tests/test_codec_golden.c and changes nothing the drift gate counts.
+static NSString *codecDisplayName(const a2dp_codec_vtable *codec) {
+    return codec->name ? @(codec->name) : @"(unnamed codec)";
+}
+
+// The sentence for a sink that cannot take this codec, built in exactly one place. Two branches
+// have to say it: the endpoint scan below and A2DP_REFUSE_CAPS_TOO_SHORT in startWithCodec:,
+// which plan D-9b fixes as "not a message of its own". They used to each carry a copy of the
+// literal, and scripts/check-golden-strings.sh satisfied its pin for this text with either copy,
+// so deleting one went unnoticed; the gate now requires the template to appear once, which two
+// copies would fail as ambiguity instead. Both callers pass the name from codecDisplayName, so
+// what the user reads is unchanged (D-9b is about the rendered string, not the source literal).
+static NSString *codecAbsentMessage(NSString *codecName) {
+    return [NSString stringWithFormat:@"these headphones don't support %@", codecName];
+}
+
+// "the element would not fit the buffer we hand the wire", said by two branches: the adapter's
+// A2DP_REFUSE_BUFFER_SMALL and a 0 from avdtp_build_set_configuration. Built once for the reason
+// codecAbsentMessage above documents - the gate reads a literal that exists twice as ambiguity.
+static NSString *codecBufferFullMessage(NSString *codecName) {
+    return [NSString stringWithFormat:@"%@'s configuration element doesn't fit the negotiation buffer", codecName];
+}
+
+// The contract violation: a refusal that named no reason. Also one construction site, because the
+// min_media_mtu guard in startWithCodec: has to say the same sentence and a second copy of the
+// literal would read to the gate as the ambiguity check 1 exists to catch.
+static NSString *codecUnreasonedMessage(NSString *codecName) {
+    return [NSString stringWithFormat:@"%@ couldn't be configured for these headphones", codecName];
+}
+
 // Our source endpoint's capabilities: media transport + LDAC, all four rates, stereo.
+// TODO(spec 002 T6): the ids below are LDAC's whatever codec is negotiated; announcing the
+// source's own endpoints per codec is T6's scope (REQ-8), not this file's.
 static size_t localCapabilities(uint8_t *out) {
     static const uint8_t caps[] = {AVDTP_CAT_MEDIA_TRANSPORT, 0, AVDTP_CAT_MEDIA_CODEC, 10, 0x00, A2DP_CODEC_VENDOR,
                                    0x2d, 0x01, 0x00, 0x00, 0xaa, 0x00, 0x3c, 0x01};
@@ -126,9 +165,13 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     return @"accepted";
 }
 
-// Finds the sink's LDAC endpoint and its capabilities. Returns its SEID, or 0 with
-// *error set.
-- (uint8_t)findLDACEndpoint:(a2dp_codec_caps *)caps error:(NSError **)error {
+// Finds the sink's endpoint for one codec and its capabilities. Returns its SEID, or 0 with
+// *error set. Which endpoint it is gets decided by identity - codec_type plus, for a vendor
+// codec, the two ids (src/codec/a2dp_codec.c) - never by a display name, so renaming what
+// avdtp.c's a2dp_codec_name() reports cannot change the choice (plan D-6).
+- (uint8_t)findEndpointForCodec:(const a2dp_codec_vtable *)codec
+                           caps:(a2dp_codec_caps *)caps
+                          error:(NSError **)error {
     uint8_t resp[AVDTP_MAX_SIGNAL];
     size_t rlen = 0;
     if (avdtp_request(&_av, AVDTP_DISCOVER, NULL, 0, resp, &rlen, 3000) != AVDTP_MSG_ACCEPT) {
@@ -143,57 +186,150 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
         uint8_t arg = (uint8_t)(seps[i].seid << 2);
         int t = avdtp_request(&_av, AVDTP_GET_ALL_CAPABILITIES, &arg, 1, resp, &rlen, 3000);
         if (t != AVDTP_MSG_ACCEPT) t = avdtp_request(&_av, AVDTP_GET_CAPABILITIES, &arg, 1, resp, &rlen, 3000);
-        if (t != AVDTP_MSG_ACCEPT || !avdtp_parse_codec(resp, rlen, caps) || strcmp(a2dp_codec_name(caps), "LDAC"))
-            continue;
+        if (t != AVDTP_MSG_ACCEPT || !avdtp_parse_codec(resp, rlen, caps) || !codec->matches(codec, caps)) continue;
         if (seps[i].in_use) {
             busy = YES;
             continue;
         }
-        if (caps->info_len < 2) continue;
+        // The endpoint has to advertise at least as many information bytes as the codec's own
+        // element, which for LDAC is the `< 2` this line carried before the vtable existed.
+        // SOFT refusal (plan D-9b): skip the SEID and set no *error, so the text the user gets
+        // stays the one below. The adapter repeats the same gate as A2DP_REFUSE_CAPS_TOO_SHORT.
+        // A2DP_CODEC_MAX_CONFIG is still one number playing two roles here - the most an
+        // adapter may write and the least it must read; a2dp_codec.h notes the split.
+        if (caps->info_len < codec->max_config_len) continue;
         return seps[i].seid;
     }
-    if (error)
-        *error = linkError(busy ? @"the headphones' LDAC endpoint is in use by another device"
-                                : @"these headphones don't support LDAC");
+    if (error) {
+        NSString *codecName = codecDisplayName(codec);
+        *error = linkError(busy ? [NSString stringWithFormat:@"the headphones' %@ endpoint is in use by another device",
+                                                            codecName]
+                                : codecAbsentMessage(codecName));
+    }
     return 0;
 }
 
 - (BOOL)startLDACAtRate:(int)sampleRate error:(NSError **)error {
-    a2dp_codec_caps caps;
-    uint8_t seid = [self findLDACEndpoint:&caps error:error];
-    if (!seid) return NO;
-    uint8_t wanted[2];
-    if (!ldac_rtp_config(sampleRate, wanted)) {
-        if (error) *error = linkError([NSString stringWithFormat:@"LDAC has no %d Hz mode", sampleRate]);
+    return [self startWithCodec:&a2dp_codec_ldac atRate:sampleRate error:error];
+}
+
+- (BOOL)startWithCodec:(const a2dp_codec_vtable *)codec atRate:(int)sampleRate error:(NSError **)error {
+    // The old entry point took no codec at all, so this argument is new surface: a NULL vtable
+    // would fault on the first field read rather than refuse. The text is pinned as kErrNoCodec.
+    if (!codec) {
+        if (error) *error = linkError(@"no codec was given to negotiate");
         return NO;
     }
-    if (!(caps.info[0] & wanted[0])) {
-        if (error)
-            *error = linkError([NSString stringWithFormat:@"these headphones don't support LDAC at %.1f kHz", sampleRate / 1000.0]);
-        return NO;
-    }
-    if (!(caps.info[1] & wanted[1])) {
-        if (error) *error = linkError(@"these headphones don't support stereo LDAC");
+    // Every message below names the codec through this, which is why they became format strings
+    // instead of constants. For LDAC each renders exactly the text pinned by
+    // tests/test_codec_golden.c (REQ-7); scripts/check-golden-strings.sh fails the test run if
+    // one of them is edited without the golden knowing. codecDisplayName rather than
+    // @(codec->name): a vtable that left name unset would raise on the way to its first message.
+    NSString *codecName = codecDisplayName(codec);
+
+    // The floor below compares `_media.outMTU < (unsigned)codec->min_media_mtu` on a uint16_t, and a
+    // non-positive value breaks it two ways (measured with a throwaway program): -5 becomes 4294967291,
+    // so the link refuses every MTU with the packet-size message after SET_CONFIGURATION, after OPEN and
+    // with the channel up, while 0 becomes 0 and the floor stops applying, accepting a 48-byte channel
+    // for a codec that needs 679. a2dp_codec.h:75 states "Every number here is strictly positive" and
+    // nothing checks it; for LDAC the guard cannot fire, which is why it is here and not in the
+    // comparison - an adapter from outside this tree (REQ-8) is refused before any signaling, with the
+    // sentence codecUnreasonedMessage already builds, so the literal stays one site.
+    if (codec->min_media_mtu <= 0) {
+        if (error) *error = linkError(codecUnreasonedMessage(codecName));
         return NO;
     }
 
-    uint8_t cfg[32];
-    size_t n = 0;
-    cfg[n++] = (uint8_t)(seid << 2);
-    cfg[n++] = (uint8_t)(kLocalSEID << 2);
-    cfg[n++] = AVDTP_CAT_MEDIA_TRANSPORT;
-    cfg[n++] = 0;
-    cfg[n++] = AVDTP_CAT_MEDIA_CODEC;
-    cfg[n++] = 10;
-    cfg[n++] = 0x00; // audio
-    cfg[n++] = A2DP_CODEC_VENDOR;
-    const uint8_t ldacIds[] = {0x2d, 0x01, 0x00, 0x00, 0xaa, 0x00};
-    memcpy(cfg + n, ldacIds, sizeof ldacIds);
-    n += sizeof ldacIds;
-    memcpy(cfg + n, wanted, sizeof wanted);
-    n += sizeof wanted;
+    a2dp_codec_caps caps;
+    uint8_t seid = [self findEndpointForCodec:codec caps:&caps error:error];
+    if (!seid) return NO;
+
+    // The codec's own information element, intersection with the sink included: the adapter
+    // decides it and names the reason it refused, so the link never has to know what a rate bit
+    // of any codec means (plan D-3, D-9b).
+    uint8_t info[A2DP_CODEC_MAX_CONFIG];
+    size_t info_len = 0;
+    a2dp_refusal why = A2DP_REFUSE_NONE;
+    if (!codec->select_config(codec, &caps, sampleRate, info, sizeof info, &info_len, &why)) {
+        if (error) {
+            switch (why) {
+            case A2DP_REFUSE_NO_MODE: // the rate has no mode in this codec
+                *error = linkError([NSString stringWithFormat:@"%@ has no %d Hz mode", codecName, sampleRate]);
+                break;
+            case A2DP_REFUSE_SINK_RATE: // the sink does not advertise that rate
+                *error = linkError([NSString stringWithFormat:@"these headphones don't support %@ at %.1f kHz",
+                                                              codecName, sampleRate / 1000.0]);
+                break;
+            case A2DP_REFUSE_SINK_CHANNELS: // nor the channel mode
+                *error =
+                    linkError([NSString stringWithFormat:@"these headphones don't support stereo %@", codecName]);
+                break;
+            case A2DP_REFUSE_CAPS_TOO_SHORT:
+                // Not a message of its own, and it must not become one (D-9b): the endpoint scan
+                // screens this and lands on the "don't support" text, which is what the user
+                // saw before the vtable existed. Reaching it here means the scan let a short
+                // element through, so that same text is the honest answer - codecAbsentMessage
+                // above is the single place that sentence is built, shared with the scan on
+                // purpose.
+                *error = linkError(codecAbsentMessage(codecName));
+                break;
+            case A2DP_REFUSE_BUFFER_SMALL:
+                *error = linkError(codecBufferFullMessage(codecName));
+                break;
+            // Defense, not a reachable branch today. Constitution Art. VI clause 2: a refusal
+            // must say why out loud, so `*error` may not be left untouched. Every case above is
+            // a listed a2dp_refusal value; a `why` outside that set (an adapter registered from
+            // outside this tree - REQ-8, spec 005 - or a value mangled across the -flto boundary)
+            // would otherwise fall out of the switch and `return NO` with the caller's error
+            // intact, i.e. exactly the silence that article forbids. It shares its sentence with
+            // the min_media_mtu guard at the top of this method rather than inventing one, and the
+            // single construction site is codecUnreasonedMessage above: the drift gate pins that
+            // literal as kErrUnreasonedFmt (once) and pins the number of times it is called, so
+            // rewording it or stopping calling it from here fails make test.
+            // Cost of writing it this way: a `default:` silences -Wswitch's "unhandled enum value"
+            // reminder, so a NEW a2dp_refusal member lands here with generic text. Add its case.
+            default:
+            case A2DP_REFUSE_NONE:
+                // Contract violation: an adapter that refuses must name a reason (a2dp_codec.h).
+                // No adapter in this tree can reach it.
+                *error = linkError(codecUnreasonedMessage(codecName));
+                break;
+            }
+        }
+        return NO;
+    }
+    // An adapter that wrote more than it declared would overrun info[] on the way out, so the
+    // length is checked before it is handed to the builder (plan D-5's guard, before any copy).
+    // Pinned as kErrTooLongFmt; one branch says it, so the literal stays here rather than in a
+    // helper, which is what the gate's exactly-once rule wants for a single site.
+    if (info_len > codec->max_config_len) {
+        if (error)
+            *error = linkError(
+                [NSString stringWithFormat:@"%@ returned a configuration element longer than it declared", codecName]);
+        return NO;
+    }
+
+    // AVDTP wrapping of that element, in production C: 2 SEID octets, an empty MEDIA_TRANSPORT,
+    // then MEDIA_CODEC with its length computed as 2 + 6 + info_len for a vendor codec. The
+    // buffer is sized by the same number, not by the 32 the hand-written code reserved for the
+    // 16 it always wrote (plan D-5). A codec whose element is longer than that buffer is refused
+    // twice over: the declared-length check above, and the builder returning 0 without writing,
+    // which is what the pin of this call's arguments in the drift gate is for.
+    uint8_t cfg[8 + 6 + A2DP_CODEC_MAX_CONFIG];
+    size_t n = avdtp_build_set_configuration(seid, kLocalSEID, codec->codec_type, codec->vendor_id,
+                                             codec->vendor_codec_id, info, info_len, cfg, sizeof cfg);
+    if (!n) {
+        if (error) *error = linkError(codecBufferFullMessage(codecName));
+        return NO;
+    }
     if ([self request:AVDTP_SET_CONFIGURATION payload:cfg len:n] != AVDTP_MSG_ACCEPT) {
-        if (error) *error = linkError([@"LDAC SET_CONFIGURATION: " stringByAppendingString:self.lastOutcome]);
+        if (error) {
+            // Composed the way the two AVDTP prefixes below still are: the golden pins this
+            // message as a prefix constant, so the literal keeps its exact text and only the
+            // name in front of it comes from the vtable.
+            NSString *prefix = [NSString stringWithFormat:@"%@ SET_CONFIGURATION: ", codecName];
+            *error = linkError([prefix stringByAppendingString:self.lastOutcome]);
+        }
         return NO;
     }
     _remoteSEID = seid;
@@ -210,10 +346,11 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     if (!_mediaSession) return NO;
     _media = [_mediaSession openChannelTo:_device psm:kPSMAVDTP error:error];
     if (!_media) return NO;
-    if (_media.outMTU < LDAC_RTP_MIN_MTU) {
+    if (_media.outMTU < (unsigned)codec->min_media_mtu) {
         if (error)
-            *error = linkError([NSString stringWithFormat:@"the headphones' packet size (%u bytes) is too small for LDAC",
-                                                          _media.outMTU]);
+            *error = linkError(
+                [NSString stringWithFormat:@"the headphones' packet size (%u bytes) is too small for %@",
+                                           _media.outMTU, codecName]);
         return NO;
     }
 

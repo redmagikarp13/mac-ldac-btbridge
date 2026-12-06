@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // A2DPLink: an A2DP source stream to one sink, built on a ClassicSession-provided
-// AVDTP signaling channel. Configures the sink's LDAC endpoint, opens the media
-// transport channel and keeps answering the sink's signaling while streaming.
+// AVDTP signaling channel. Configures the sink's endpoint for a codec vtable, opens the
+// media transport channel and keeps answering the sink's signaling while streaming.
 
 #import <Foundation/Foundation.h>
 
+#import "a2dp_codec.h"
 #import "ClassicSession.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -13,7 +14,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithDevice:(NSUUID *)device signaling:(L2CAPChannel *)signaling;
 
-// Finds the sink's LDAC endpoint and brings a stream at sampleRate to STREAMING.
+// Brings a stream at sampleRate to STREAMING on an endpoint of the codec `codec` describes:
+// the link finds the sink's endpoint by identity (codec_type and, for a vendor codec, the two
+// ids - not by name), asks the vtable for the codec information element and wraps it in
+// AVDTP categories. Every refusal names the codec by codec->name.
+- (BOOL)startWithCodec:(const a2dp_codec_vtable *)codec atRate:(int)sampleRate error:(NSError **)error;
+
+// Finds the sink's LDAC endpoint and brings a stream at sampleRate to STREAMING. Wrapper
+// around startWithCodec:atRate:error: with the LDAC adapter (src/codec/a2dp_codec_ldac.c).
 - (BOOL)startLDACAtRate:(int)sampleRate error:(NSError **)error;
 
 // Valid once started.

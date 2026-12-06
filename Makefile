@@ -55,6 +55,12 @@ INCLUDES = -Isrc/bluetooth -Isrc/audio -Isrc/codec -Isrc/engine -I$(LDAC_DIR)/in
 
 BLUETOOTH = src/bluetooth/ClassicSession.m src/bluetooth/A2DPLink.m src/bluetooth/avdtp.c
 AUDIO = src/audio/SystemAudioTap.m src/audio/AudioDevices.m
+# The vtable adapter (src/codec/a2dp_codec_ldac.c) and the shared matcher
+# (src/codec/a2dp_codec.c) are deliberately NOT here. Nothing in the app or the tools calls
+# them until T3 rewires the engine and the link, and spec 002 promises no observable change -
+# so the product binary must not grow inert code (plan D-9d). They build in the test targets
+# below; T3 promotes them here. `make -s CONFIG=debug` is the honest place to check it, because
+# the release link's -flto and -Wl,-dead_strip would drop the same code anyway.
 CODEC = src/codec/ldac_rtp.c
 ENGINE = src/engine/BridgeEngine.m
 APP_SRCS = app/main.m app/AppDelegate.m
@@ -120,15 +126,29 @@ $(BUILD)/test_codec_golden: tests/test_codec_golden.c src/codec/ldac_rtp.c src/c
 	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_golden.c src/codec/ldac_rtp.c src/bluetooth/avdtp.c \
 		$(LDAC_LIB) -o $@ $(LDFLAGS)
 
-test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden
+# The vtable contract and its LDAC adapter (spec 002 REQ-1/REQ-2). Every check runs
+# production code, so this links the adapter plus what it delegates to: ldac_rtp.c for the
+# real encoder calls, avdtp.c for avdtp_parse_codec / a2dp_codec_name on the shared fixture,
+# and a2dp_codec.c for the shared matcher the adapter assigns to .matches (plan D-9c) - the
+# two codec files that are not in $(CODEC) yet land here (D-9d).
+# No $(FRAMEWORKS): the binary pulls in no Obj-C, same as the golden.
+$(BUILD)/test_codec_vtable: tests/test_codec_vtable.c src/codec/a2dp_codec.h src/codec/a2dp_codec.c \
+		src/codec/a2dp_codec_ldac.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h src/bluetooth/avdtp.c \
+		src/bluetooth/avdtp.h $(LDAC_DIR)/inc/ldacBT.h tests/avdtp_fixtures.h $(LDAC_LIB) | $(BUILD)
+	$(CC) $(CFLAGS) $(INCLUDES) tests/test_codec_vtable.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
+		src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) -o $@ $(LDFLAGS)
+
+test: $(BUILD)/test_avdtp $(BUILD)/test_codec_golden $(BUILD)/test_codec_vtable
 	./$(BUILD)/test_avdtp
 	./$(BUILD)/test_codec_golden
+	./$(BUILD)/test_codec_vtable
 
-# Both tests under ASan/UBSan. The golden variant matters because its localCapabilities
+# All three tests under ASan/UBSan. The golden variant matters because its localCapabilities
 # builder writes built[14] via 14 unchecked built[n++] stores (no capacity guard), and
 # ldac_rtp_create is called on paths that today return before its calloc.
 test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/avdtp_fixtures.h \
 		tests/test_codec_golden.c src/codec/ldac_rtp.c src/codec/ldac_rtp.h $(LDAC_DIR)/inc/ldacBT.h \
+		tests/test_codec_vtable.c src/codec/a2dp_codec.h src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c \
 		$(LDAC_LIB) | $(BUILD)
 	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
 		tests/test_avdtp.c src/bluetooth/avdtp.c -o $(BUILD)/test_avdtp_asan
@@ -137,6 +157,15 @@ test-asan: tests/test_avdtp.c src/bluetooth/avdtp.c src/bluetooth/avdtp.h tests/
 		tests/test_codec_golden.c src/codec/ldac_rtp.c src/bluetooth/avdtp.c $(LDAC_LIB) \
 		-o $(BUILD)/test_codec_golden_asan
 	./$(BUILD)/test_codec_golden_asan
+	# Runs the adapter's delegation too. Note this does NOT catch an unpaired create/destroy:
+	# Darwin's ASan has no leak detector (ASAN_OPTIONS=detect_leaks=1 aborts with "not
+	# supported on this platform"), so the pairing in test_codec_vtable.c is by construction.
+	# What this variant does cover is a store past the end of a buffer in the wrapper, which is
+	# exactly the risk in an encode() that forwards to a length-blind callee.
+	$(CC) -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PREFIX_MAP) $(INCLUDES) \
+		tests/test_codec_vtable.c src/codec/a2dp_codec.c src/codec/a2dp_codec_ldac.c src/codec/ldac_rtp.c \
+		src/bluetooth/avdtp.c $(LDAC_LIB) -o $(BUILD)/test_codec_vtable_asan
+	./$(BUILD)/test_codec_vtable_asan
 
 install:
 	$(MAKE) CONFIG=release

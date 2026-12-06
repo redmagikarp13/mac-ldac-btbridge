@@ -137,3 +137,11 @@ const char *a2dp_codec_name(const a2dp_codec_caps *c);
 size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, uint8_t codec_type,
                                      uint32_t vendor_id, uint16_t vendor_codec_id, const uint8_t *info,
                                      size_t info_len, uint8_t *out, size_t out_cap);
+
+// Whether a bluetoothd L2CAP channel-open result deserves another attempt inside the
+// media open's bounded window (ClassicSession.m openMediaChannelTo:psm:error:).
+// Transient: 454 (PSM 25 already owned by macOS's A2DP, docs/protocol.md:47-48) and
+// 1804 (no ACL to the device yet, kResultNoLink at ClassicSession.m:29). Success (0)
+// and every other result are terminal. Pure policy in C so a test binary can pin it
+// (tests/test_channel_retry.c) - no test binary links Obj-C.
+bool avdtp_channel_open_retryable(int64_t result);

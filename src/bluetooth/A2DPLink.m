@@ -344,7 +344,7 @@ static uint8_t handleCommand(void *ctx, const avdtp_msg *cmd, uint8_t *resp, siz
     // session keeps its open/close bookkeeping apart from the signaling channel.
     _mediaSession = [[ClassicSession alloc] initWithName:@"btbridge.media" error:error];
     if (!_mediaSession) return NO;
-    _media = [_mediaSession openChannelTo:_device psm:kPSMAVDTP error:error];
+    _media = [_mediaSession openMediaChannelTo:_device psm:kPSMAVDTP error:error];
     if (!_media) return NO;
     if (_media.outMTU < (unsigned)codec->min_media_mtu) {
         if (error)

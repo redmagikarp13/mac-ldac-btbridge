@@ -35,6 +35,11 @@ static const uint16_t kPSMAVDTP = 0x19;
 // Opens an L2CAP channel on a device bluetoothd already has a link to.
 - (nullable L2CAPChannel *)openChannelTo:(NSUUID *)device psm:(uint16_t)psm error:(NSError **)error;
 
+// Like openChannelTo:, but for the media channel: retries while bluetoothd's result is
+// transient (avdtp_channel_open_retryable in avdtp.h) inside a short bounded window,
+// never dropping the link. On exhaustion the error names the last result and the window.
+- (nullable L2CAPChannel *)openMediaChannelTo:(NSUUID *)device psm:(uint16_t)psm error:(NSError **)error;
+
 // Drops the system's link to the device and brings it back up, opening our own AVDTP
 // signaling channel the moment the ACL exists, before bluetoothd's A2DP service
 // (which starts roughly half a second later) can claim PSM 25.

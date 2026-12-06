@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #import "ClassicSession.h"
+#import "avdtp.h"
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -28,6 +29,11 @@ static const int64_t kPairingStatePaired = 1;
 static const int64_t kResultNoLink = 1804;
 // How long the take-over keeps polling for the link to come back.
 static const double kTakeOverWindowSeconds = 15;
+// How long the media open keeps retrying transient refusals (spec 008 D-2). Short on
+// purpose: unlike takeOverAVDTP:, the ACL already exists here and a 454 answers
+// immediately, so one that outlives this window means macOS kept the PSM - insisting
+// longer is fighting it deliberately.
+static const double kMediaOpenWindowSeconds = 3.0;
 
 static NSError *makeError(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static NSError *makeError(NSString *fmt, ...) {
@@ -311,6 +317,39 @@ static xpc_object_t peerArgs(NSUUID *device) {
         return nil;
     }
     return [self takeChannelOrError:error];
+}
+
+// The media channel's open (spec 008 D-1/D-2): same request as openChannelTo:, but a
+// transient refusal is retried inside kMediaOpenWindowSeconds instead of failing the
+// run. No forceDisconnect/connect here - the ACL and our signaling channel must stay up.
+- (L2CAPChannel *)openMediaChannelTo:(NSUUID *)device psm:(uint16_t)psm error:(NSError **)error {
+    [self watch:device];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kMediaOpenWindowSeconds];
+    int64_t result = 0;
+    BOOL answered = NO;
+    while (!self.invalidated && deadline.timeIntervalSinceNow > 0) {
+        // 1 s per attempt, not openChannelTo:'s 15: a 454 answers immediately, and one
+        // 15 s wait would eat the whole window (D-2).
+        if ([self requestChannel:device psm:psm timeout:1.0]) {
+            result = [self lastOpenResult];
+            answered = YES;
+            // The retry decision is C (REQ-2), pinned by tests/test_channel_retry.c.
+            // Success (0) and every terminal result leave through takeChannelOrError:,
+            // which either hands back the channel or names the result.
+            if (!avdtp_channel_open_retryable(result)) return [self takeChannelOrError:error];
+        }
+        usleep(15 * 1000); // same cadence as takeOverAVDTP:'s poll loop
+    }
+    if (error) {
+        if (self.invalidated)
+            *error = makeError(@"bluetoothd closed the connection");
+        else if (answered)
+            *error = makeError(@"L2CAP open still refused (bluetoothd result %lld) after retrying for %.1f s",
+                               result, kMediaOpenWindowSeconds);
+        else
+            *error = makeError(@"no answer to L2CAP open on PSM 0x%x within %.1f s", psm, kMediaOpenWindowSeconds);
+    }
+    return nil;
 }
 
 - (L2CAPChannel *)takeOverAVDTP:(NSUUID *)device error:(NSError **)error {

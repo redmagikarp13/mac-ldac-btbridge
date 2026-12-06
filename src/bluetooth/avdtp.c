@@ -345,3 +345,19 @@ size_t avdtp_build_set_configuration(uint8_t remote_seid, uint8_t local_seid, ui
     }
     return n;
 }
+
+// Retry policy for bluetoothd's L2CAP channel-open results (spec 008 REQ-2). The Obj-C
+// media open loop (ClassicSession.m openMediaChannelTo:psm:error:) calls this instead of
+// owning an `if (result == 454)` of its own, because no test binary links Obj-C: policy
+// there would be faith, not a test (the lesson of spec 002 D-8).
+//
+// The transient codes, with the source of each:
+//   454  = refused, PSM 25 already owned by macOS's A2DP (docs/protocol.md:47-48).
+//          Transient while the system service hands the PSM back.
+//   1804 = no ACL to the device yet (kResultNoLink, ClassicSession.m:29; the same value
+//          is documented in docs/protocol.md:47).
+// Success (0) and every other result are terminal: an unknown code must not become a
+// retry storm against bluetoothd.
+bool avdtp_channel_open_retryable(int64_t result) {
+    return result == 454 || result == 1804;
+}

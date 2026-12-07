@@ -294,7 +294,20 @@ static xpc_object_t peerArgs(NSUUID *device) {
     [self drain:_channelEvent];
     xpc_object_t args = peerArgs(device);
     xpc_dictionary_set_int64(args, "kCBMsgArgPSM", psm);
-    xpc_dictionary_set_value(args, "kCBMsgArgOptions", emptyDict());
+    xpc_object_t opts = emptyDict();
+    // Spec 008 T1c, measurement gate. bluetoothd logs this request as
+    // "inMTU:1024 inMPS:1024 initialCredits:65535 creditAckDelta:30000 priority:0 packetBased:0"
+    // (evidence/ldac-clean-run-2026-12-07.txt), so it reads the priority field even though
+    // docs/protocol.md:60 calls kCBL2CAPChannelPriority "ignored for classic channels" on
+    // macOS 15.8. Lucid 1.1.5 raises ACL priority right after the media channel opens
+    // (acl_priority_high_sent, Broadcom HCI vendor opcode 0xFC57). Env-gated so one binary
+    // can A/B: BTBRIDGE_L2CAP_PRIORITY=<int>. The value domain is unknown -- that is what the
+    // measurement is for.
+    const char *prio = getenv("BTBRIDGE_L2CAP_PRIORITY");
+    if (prio) {
+        xpc_dictionary_set_int64(opts, "kCBL2CAPChannelPriority", strtoll(prio, NULL, 10));
+    }
+    xpc_dictionary_set_value(args, "kCBMsgArgOptions", opts);
     [self send:kMsgOpenChannel args:args];
     return [self wait:_channelEvent seconds:timeout];
 }

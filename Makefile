@@ -210,3 +210,10 @@ clean:
 	rm -rf build
 
 .PHONY: all tools test test-asan install clean
+
+# Spec 009 T0 (gate F0): HCI reachability spike. Deliberately NOT part of `all` or `test:` —
+# it is a diagnostic, not product code, and it only enumerates/opens IOKit services.
+HCI_PROBE = build/release/hci-probe
+hci-probe: $(HCI_PROBE)
+$(HCI_PROBE): tools/hci_probe.m src/bluetooth/avdtp.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< -framework Foundation -framework IOKit

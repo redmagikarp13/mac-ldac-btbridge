@@ -217,3 +217,10 @@ HCI_PROBE = build/release/hci-probe
 hci-probe: $(HCI_PROBE)
 $(HCI_PROBE): tools/hci_probe.m src/bluetooth/avdtp.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< -framework Foundation -framework IOKit
+
+# Spec 009 T0 stage 2A: takes the HCI slot with bluetoothd out and gives it back in the same
+# process. Diagnostic only: not in `all`, not in `test:`, and it calls no external method.
+HCI_STAGE2 = build/release/hci-stage2
+hci-stage2: $(HCI_STAGE2)
+$(HCI_STAGE2): tools/hci_stage2.m | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< -framework Foundation -framework IOKit

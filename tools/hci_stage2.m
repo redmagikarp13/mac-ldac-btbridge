@@ -39,6 +39,7 @@ static const char *pidOfBluetoothd(void) {
 }
 static const char *kPlist = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist";
 static volatile sig_atomic_t gRestoreRequested = 0;
+volatile sig_atomic_t g_stoppedPid = 0;
 
 static void onSignal(int sig) { (void)sig; gRestoreRequested = 1; }
 
@@ -46,6 +47,12 @@ static void onSignal(int sig) { (void)sig; gRestoreRequested = 1; }
 static void restoreBluetoothd(void) {
     printf("\n[restore] religando o bluetoothd...\n");
     fflush(stdout);
+    extern volatile sig_atomic_t g_stoppedPid;
+    if (g_stoppedPid > 1) {
+        kill((pid_t)g_stoppedPid, SIGCONT);
+        printf("[restore] SIGCONT em %d (o congelado voltou a rodar)\n", g_stoppedPid);
+        g_stoppedPid = 0;
+    }
     int running = system("pgrep -x bluetoothd > /dev/null 2>&1") == 0;
     if (!running) {
         char cmd[512];
@@ -110,6 +117,9 @@ int main(int argc, char **argv) {
         int useKill = strstr(cmdline_flags(), "--kill") != NULL;
 
         // 1) release the slot
+        int useFreeze = strstr(cmdline_flags(), "--freeze") != NULL;
+        pid_t stoppedPid = 0;   // quem deixamos congelado e que PRECISA ser religado na saída
+
         pid_t origPid = 0;
         if (useKill) {
             origPid = (pid_t)atoi(pidOfBluetoothd());
@@ -151,17 +161,33 @@ int main(int argc, char **argv) {
             io_connect_t conn = IO_OBJECT_NULL;
             IOReturn r0 = 0xe00002c7;
             if (useKill) {
-                // Tight race: after the original dies there is ~1 s before the replacement grabs the
-                // slot. Poll every 10 ms and keep trying even if a respawn appears (if it already
-                // opened, we simply get exclusive-access again and keep trying briefly).
+                // --freeze reproduz o watchdog do Lucid v1 (replacement_stop): assim que o launchd
+                // relança o bluetoothd, congelamos ANTES de ele abrir o HCI, e então tentamos nós.
+                // Distingue "cliente-zumbi do kext" de "o substituto chegou primeiro".
                 double t0 = CFAbsoluteTimeGetCurrent();
-                for (int i = 0; i < 250; i++) {
+                for (int i = 0; i < 600; i++) {
+                    if (useFreeze && stoppedPid == 0) {
+                        pid_t fresh = (pid_t)atoi(pidOfBluetoothd());
+                        if (fresh > 1 && fresh != origPid) {
+                            if (kill(fresh, SIGSTOP) == 0) {
+                                stoppedPid = fresh;
+                                g_stoppedPid = fresh;
+                                printf("    congelado o substituto pid %d em %.0f ms\n", fresh, (CFAbsoluteTimeGetCurrent() - t0) * 1000);
+                            }
+                        }
+                    }
                     io_object_t s2 = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("IOBluetoothHCIController"));
                     if (s2 != IO_OBJECT_NULL) { r0 = tryOpen(s2, 0, &conn); IOObjectRelease(s2); }
                     if (r0 == KERN_SUCCESS) { printf("    ABRIU após %.0f ms (tentativa %d)\n", (CFAbsoluteTimeGetCurrent() - t0) * 1000, i + 1); break; }
                     usleep(10 * 1000);
                 }
                 if (r0 != KERN_SUCCESS) printf("    não abriu em %.0f ms (último kr=0x%08x)\n", (CFAbsoluteTimeGetCurrent() - t0) * 1000, r0);
+                if (useFreeze && stoppedPid > 0) {
+                    // Existe ainda um IOBluetoothHCIUserClient com o detentor morto? Isso é o
+                    // desempate cliente-zumbi vs corrida.
+                    printf("    user clients do HCI agora: %s\n",
+                           system("ioreg -p IOService -c IOBluetoothHCIController -r -l 2>/dev/null | grep -c IOBluetoothHCIUserClient") == 0 ? "(contado acima)" : "(vazio)");
+                }
             } else {
                 r0 = tryOpen(svc, 0, &conn);
             }

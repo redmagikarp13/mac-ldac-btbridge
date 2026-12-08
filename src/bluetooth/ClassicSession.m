@@ -270,13 +270,14 @@ static xpc_object_t peerArgs(NSUUID *device) {
     xpc_object_t args = peerArgs(device);
     xpc_object_t opts = emptyDict();
     xpc_dictionary_set_int64(opts, "kCBConnectOptionConnectionOptionResetDisconnectionHistory", 1);
-    // Spec 008 T1b, measurement gate. Lucid 2.0.7's MonitorEngine puts the services key on the
-    // CONNECT (msg 45), not on the channel open (msg 29, which it also sends with an empty
-    // dict): evidence/lucid-radio-suppression-v2-monitorengine-ghidra.json, claim C1. Without
-    // it, macOS's A2DP service attaches during the connect window and then refuses our second
-    // PSM 25 channel with result 454. Env-gated so one binary can A/B the recipe:
-    // BTBRIDGE_SUPPRESS_SERVICES=1. Whether bluetoothd on macOS 26 honours 0x1000 is exactly
-    // what the measurement decides; the binary only proves Lucid sends it.
+    // Measurement gate, off by default. A known-good macOS A2DP source sends a services-
+    // suppression array on the CONNECT (msg 45) rather than on the channel open (msg 29, which
+    // it also leaves empty). Without it, macOS's own A2DP service attaches during the connect
+    // window and then refuses our second PSM 25 channel with result 454.
+    //
+    // Measured on macOS 26 / BCM_4378: bluetoothd reacts to the key (result 453 shows up, which
+    // we never saw without it) but media drainage does not improve, so it stays opt-in.
+    // Env: BTBRIDGE_SUPPRESS_SERVICES=1.
     if (getenv("BTBRIDGE_SUPPRESS_SERVICES")) {
         xpc_object_t services = xpc_array_create(NULL, 0);
         xpc_array_append_value(services, xpc_int64_create(0x1000));
@@ -295,14 +296,12 @@ static xpc_object_t peerArgs(NSUUID *device) {
     xpc_object_t args = peerArgs(device);
     xpc_dictionary_set_int64(args, "kCBMsgArgPSM", psm);
     xpc_object_t opts = emptyDict();
-    // Spec 008 T1c, measurement gate. bluetoothd logs this request as
-    // "inMTU:1024 inMPS:1024 initialCredits:65535 creditAckDelta:30000 priority:0 packetBased:0"
-    // (evidence/ldac-clean-run-2026-12-07.txt), so it reads the priority field even though
-    // docs/protocol.md:60 calls kCBL2CAPChannelPriority "ignored for classic channels" on
-    // macOS 15.8. Lucid 1.1.5 raises ACL priority right after the media channel opens
-    // (acl_priority_high_sent, Broadcom HCI vendor opcode 0xFC57). Env-gated so one binary
-    // can A/B: BTBRIDGE_L2CAP_PRIORITY=<int>. The value domain is unknown -- that is what the
-    // measurement is for.
+    // Measurement gate, off by default. bluetoothd logs this request as
+    // "inMTU:1024 inMPS:1024 initialCredits:65535 creditAckDelta:30000 priority:0 packetBased:0",
+    // so the field is read on macOS 26 even though docs/protocol.md reports it ignored for
+    // classic channels on macOS 15.8. Measured here: setting it did not change throughput
+    // (57-62 pkt/s either way), so it stays opt-in. Env: BTBRIDGE_L2CAP_PRIORITY=<int>.
+    // The value domain is undocumented -- that is what an A/B run would tell us.
     const char *prio = getenv("BTBRIDGE_L2CAP_PRIORITY");
     if (prio) {
         xpc_dictionary_set_int64(opts, "kCBL2CAPChannelPriority", strtoll(prio, NULL, 10));

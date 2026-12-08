@@ -121,7 +121,8 @@ static void expect_str(const char *what, const char *got, const char *want) {
 // The identity octets are written little-endian exactly as avdtp.c:254-255 reads them back,
 // from the macros in avdtp.h:47-50, so no identity byte is typed from memory here.
 // `cap` is the caller's array size: an element longer than what a buffer holds returns 0
-// instead of writing past it. Spec 005 will pass a 40-byte element through here, and a
+// instead of writing past it. The aptX Adaptive work passes a 40-byte capability
+// element through here, and a
 // silently overflowing helper would corrupt the test rather than report.
 static size_t build_caps(uint8_t *out, size_t cap, uint8_t codec_type, uint32_t vendor_id,
                          uint16_t vendor_codec_id, const uint8_t *info, size_t info_len) {

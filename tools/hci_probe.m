@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Spec 009, task T0 (gate F0), stage 1: is the HCI user client reachable at all?
+// HCI reachability spike, stage 1: is the HCI user client reachable at all?
 //
 // This tool only enumerates the IOKit registry and calls IOServiceOpen(). It deliberately does
 // NOT call external methods: the method index that carries an HCI request is private to
@@ -71,7 +71,7 @@ static void probeClass(NSString *className) {
             IOReturn openResult = IOServiceOpen(svc, mach_task_self(), type, &conn);
             printf("    IOServiceOpen(type=%u): %s", type, describe(openResult).UTF8String);
             if (openResult == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
-                printf("  [conexão estabelecida; nenhum método chamado]");
+                printf("  [connected; no external method called]");
                 IOServiceClose(conn);
             }
             printf("\n");
@@ -84,19 +84,19 @@ static void probeClass(NSString *className) {
 
 int main(void) {
     @autoreleasepool {
-        printf("hci-probe — spec 009 T0 stage 1 (enumera e abre; NÃO chama métodos)\n");
+        printf("hci-probe — stage 1: enumerate and open; it never calls external methods\n");
         printf("euid=%u (%s)  pid=%d\n", geteuid(), geteuid() == 0 ? "root" : "não-root", getpid());
 
         // Is the framework already loaded in this process? If a client of IOBluetooth exists,
         // its user client shows up as IOBluetoothHCIUserClient instances.
-        printf("bluetoothd vivo? %s\n", system("pgrep -x bluetoothd > /dev/null 2>&1") == 0 ? "sim" : "não");
+        printf("bluetoothd alive? %s\n", system("pgrep -x bluetoothd > /dev/null 2>&1") == 0 ? "yes" : "no");
 
         probeClass(@"IOBluetoothHCIController");
         probeClass(@"IOBluetoothHCIUserClient");
 
-        printf("\nInterpretação: kIOReturnNotPrivileged/NotPermitted aqui significa que a porta\n");
-        printf("existe mas fecha para o nosso uid — o helper root teria chance. kIOReturnExclusiveAccess\n");
-        printf("significa que outro cliente (quase certamente o bluetoothd) já tem o canal.\n");
+        printf("\nReading: kIOReturnNotPrivileged/NotPermitted would mean the port exists but is\n");
+        printf("closed to our uid. kIOReturnExclusiveAccess means another client already holds\n");
+        printf("the channel — on macOS that is bluetoothd.\n");
     }
     return 0;
 }
